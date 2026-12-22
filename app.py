@@ -227,8 +227,12 @@ from execution import register_execution
 settle_virtual=register_execution(app,db,user,fail,sym)
 from alerts import register_alerts
 collect_alerts=register_alerts(app,db,user,fail)
+from operations import register_operations
+operations_service=register_operations(app,db,user,fail,sym,market_service)
+from delivery import register_delivery
+deliver_alert=register_delivery(app,db,user,fail)
 def maintenance():
-    settle_virtual();collect_alerts()
+    operations_service["daily"]();settle_virtual();operations_service["strategy"]();collect_alerts();deliver_alert()
 market_service['set_maintenance'](maintenance)
 from security import register_security
 verify_mfa=register_security(app,db,user,fail,password,login_guard,DB)

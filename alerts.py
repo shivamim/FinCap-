@@ -8,7 +8,7 @@ def register_alerts(app,db,user,fail):
     def collect():
         with db() as c:
             c.execute('BEGIN IMMEDIATE')
-            for tab,state,name,detail in [('agent_jobs',('completed','failed','cancelled'),'Research job','stage'),('refresh_tasks',('completed','failed'),'Data refresh','symbol'),('virtual_orders',('filled','rejected','cancelled'),'Virtual order','symbol')]:
+            for tab,state,name,detail in [('agent_jobs',('completed','failed','cancelled'),'Research job','stage'),('refresh_tasks',('completed','failed'),'Data refresh','symbol'),('virtual_orders',('filled','rejected','cancelled'),'Virtual order','symbol'),('strategy_orders',('filled','rejected','cancelled'),'Strategy simulation','symbol')]:
                 marks=','.join('?' for _ in state)
                 # tab and column names are fixed constants, never user input.
                 rows=c.execute(f'SELECT id,user_id,status,{detail} detail FROM {tab} WHERE status IN ({marks})',state)

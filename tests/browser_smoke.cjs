@@ -19,6 +19,13 @@ const path=require('path');
   await p.getByText('DEMO ONLY / NOT TRADEABLE',{exact:false}).waitFor();
   await p.click('[data-page=assistant]');await p.click('[data-q="Review my portfolio"]');
   await p.getByText('You have 1 positions.',{exact:false}).waitFor();
+  await p.click('[data-page=operations]');
+  await p.getByText('Daily historical data refresh',{exact:true}).waitFor();
+  await p.check('#strenable');await p.check('#strconfirm');await p.click('#strategypolicy button');
+  await p.getByText('Paper policy saved').waitFor();
+  await p.getByText('Enabled',{exact:true}).first().waitFor();
+  await p.uncheck('#strenable');await p.click('#strategypolicy button');
+  await p.getByText('Paused',{exact:true}).waitFor();
   if(errors.length)throw Error(errors.join('; '));
   console.log('Browser smoke test passed');
  } finally {await browser.close()}

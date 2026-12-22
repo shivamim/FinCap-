@@ -4,7 +4,7 @@ WORKDIR /app
 RUN groupadd --system fincap && useradd --system --gid fincap --home-dir /app fincap && mkdir -p /app/data && chown fincap:fincap /app/data
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY --chown=fincap:fincap app.py engine.py ensemble.py v2.py agents.py market.py intelligence.py accounting.py execution.py security.py alerts.py manage.py ./
+COPY --chown=fincap:fincap app.py engine.py ensemble.py v2.py agents.py market.py intelligence.py accounting.py execution.py security.py alerts.py operations.py delivery.py manage.py ./
 COPY --chown=fincap:fincap static ./static
 USER fincap
 EXPOSE 8000

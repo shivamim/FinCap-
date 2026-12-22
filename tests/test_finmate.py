@@ -270,6 +270,71 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(a.post('/api/logout').status_code,200)
         self.assertEqual(a.post('/api/login',json={'email':'release@example.com','password':'release-password','code':totp(sec,base)}).status_code,401)
         self.assertEqual(a.post('/api/login',json={'email':'release@example.com','password':'release-password','code':totp(sec,base+1)}).status_code,200)
+    def test_v9_automation(self):
+        from app import db,operations_service,deliver_alert,collect_alerts
+        from operations import bars
+        from unittest.mock import patch
+        from datetime import datetime,timezone
+        from v2 import fingerprint,IST
+        import json
+        a=TestClient(app);b=TestClient(app)
+        with db() as c:c.execute('DELETE FROM auth_attempts')
+        self.assertEqual(a.post('/api/signup',json={'email':'automation@example.com','password':'automation-password'}).status_code,200)
+        self.assertEqual(b.post('/api/signup',json={'email':'isolation@example.com','password':'isolation-password'}).status_code,200)
+        self.assertIsNone(a.get('/api/v9/strategy').json()['policy'])
+        self.assertEqual(a.put('/api/v9/strategy',json={'enabled':True}).status_code,400)
+        t=datetime(2026,6,10,4,tzinfo=timezone.utc)
+        anchor=(t.astimezone(IST).date()-timedelta(days=1)).isoformat()
+        src='Upstox V3 daily / NSE_EQ|TEST / adjustment unverified'
+        with db() as c:
+            uid=c.execute("SELECT id FROM users WHERE email='automation@example.com'").fetchone()[0]
+            c.execute('INSERT INTO dataset_meta VALUES(?,?,?,?,?,?,?)',(uid,'AUTO','Equity','upstox','NSE_EQ|TEST',anchor,t.isoformat()))
+            c.execute('INSERT INTO candles VALUES(?,?,?,?,?,?,?,?,?)',(uid,'AUTO',anchor,100,110,95,100,100000,src))
+        with patch('operations.now',return_value=t):
+            with patch.dict(os.environ,{'UPSTOX_OWNER_EMAIL':'automation@example.com','UPSTOX_ACCESS_TOKEN':'mock'}):
+                self.assertEqual(a.put('/api/v9/maintenance',json={'enabled':True,'symbols':['AUTO']}).status_code,200)
+                operations_service['daily']();operations_service['daily']()
+                self.assertEqual(len(a.get('/api/v4/tasks').json()),1)
+                self.assertEqual(b.get('/api/v9/maintenance').json()['symbols'],[])
+            self.assertEqual(a.put('/api/v9/strategy',json={'enabled':True,'confirmed':True}).status_code,200)
+            with db() as c:
+                model={'version':'fixture','score':.8,'eligible':True,'signal':'POSITIVE RESEARCH CANDIDATE','as_of':anchor,'horizon':1}
+                decision={'status':'RESEARCH CANDIDATE / HUMAN REVIEW','blockers':[]}
+                info={'kind':'Equity'}
+                def report(s,d):
+                    return {'symbol':s,'agents':{'decision':{'evidence':d},'prediction':{'evidence':model},'data':{'status':'ok','evidence':info}}}
+                result={'reports':[report('AUTO',decision),report('BLOCKED',{'status':'NO ACTION / REVIEW','blockers':['missing data']})]}
+                c.execute("INSERT INTO agent_jobs(user_id,kind,config,status,created,finished,result) VALUES(?, 'manual','{}','completed',?,?,?)",(uid,t.isoformat(),t.isoformat(),json.dumps(result)))
+                c.execute('INSERT INTO predictions(user_id,symbol,horizon,anchor,issued,source,version,score,signal,prefix_hash,status) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(uid,'AUTO',1,anchor,t.isoformat(),src,'fixture',.8,decision['status'],fingerprint(bars(c,uid,'AUTO')),'pending'))
+            operations_service['strategy']();operations_service['strategy']()
+        state=a.get('/api/v9/strategy').json()
+        self.assertEqual(len(state['orders']),1);self.assertEqual(state['orders'][0]['status'],'pending')
+        self.assertEqual(len(state['reviews']),2);self.assertEqual(b.get('/api/v9/strategy').json()['orders'],[])
+        with db() as c:
+            c.execute('INSERT INTO candles VALUES(?,?,?,?,?,?,?,?,?)',(uid,'AUTO','2026-06-11',100,110,95,100,100000,src))
+        with patch('operations.now',return_value=t+timedelta(days=2)):
+            operations_service['strategy']();operations_service['strategy']()
+        state=a.get('/api/v9/strategy').json()
+        self.assertEqual(state['orders'][0]['status'],'filled');self.assertEqual(len(state['positions']),1)
+        self.assertLess(state['policy']['cash'],state['policy']['capital'])
+        with db() as c:c.execute('INSERT INTO candles VALUES(?,?,?,?,?,?,?,?,?)',(uid,'AUTO','2026-06-12',102,110,95,103,100000,src))
+        with patch('operations.now',return_value=t+timedelta(days=3)):operations_service['strategy']()
+        self.assertEqual(a.get('/api/v9/strategy').json()['orders'][0]['side'],'SELL')
+        self.assertEqual(a.put('/api/v9/strategy',json={'enabled':False}).status_code,200)
+        self.assertEqual(a.get('/api/v9/strategy').json()['orders'][0]['status'],'cancelled')
+        self.assertEqual(a.get('/static/operations.js').status_code,200)
+        collect_alerts()
+        self.assertFalse(a.get('/api/v9/delivery').json()['enabled'])
+        self.assertEqual(a.put('/api/v9/delivery',json={'enabled':True,'confirmed':True}).status_code,400)
+        creds={'FINCAP_TELEGRAM_OWNER_EMAIL':'automation@example.com','FINCAP_TELEGRAM_BOT_TOKEN':'123456:abcdefghijklmnopqrstuvwxyz','FINCAP_TELEGRAM_CHAT_ID':'123456'}
+        with patch.dict(os.environ,creds),patch('delivery.send',return_value=True) as sender:
+            self.assertEqual(a.put('/api/v9/delivery',json={'enabled':True,'confirmed':True}).status_code,200)
+            self.assertEqual(b.put('/api/v9/delivery',json={'enabled':True,'confirmed':True}).status_code,400)
+            deliver_alert();sender.assert_not_called()
+            with db() as c:c.execute("INSERT INTO inbox(user_id,event_key,title,message,created) VALUES(?,?,?,?,?)",(uid,'fixture-new','New','No message content should be sent',t.isoformat()))
+            deliver_alert();deliver_alert();sender.assert_called_once_with(creds['FINCAP_TELEGRAM_BOT_TOKEN'],creds['FINCAP_TELEGRAM_CHAT_ID'])
+            self.assertEqual(a.get('/api/v9/delivery').json()['counts'],{'sent':1})
+
     def test_insufficient(self):
         with self.assertRaises(ValueError):analyze(dataset()[:10])
 if __name__=='__main__':unittest.main()
