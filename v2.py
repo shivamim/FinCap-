@@ -20,7 +20,9 @@ def upstox_get(path, token):
         def redirect_request(self,*args,**kwargs): return None
     try:
         with urllib.request.build_opener(NoRedirect).open(req,timeout=20) as r:
-            payload=json.loads(r.read(8_000_001))
+            raw=r.read(8_000_001)
+            if len(raw)>8_000_000:raise ValueError('Response exceeds limit')
+            payload=json.loads(raw)
         if payload.get('status')!='success': raise ValueError('Provider returned unsuccessful status')
         return payload['data']
     except urllib.error.HTTPError as e:
@@ -100,6 +102,8 @@ def register(app,db,user,fail,sym,kind,num,day):
             current=c.execute('SELECT count(*) FROM candles WHERE user_id=? AND symbol=?',(uid,s)).fetchone()[0]
             prev=c.execute('SELECT * FROM dataset_meta WHERE user_id=? AND symbol=?',(uid,s)).fetchone()
             if current and (not prev or prev['provider']!='upstox' or prev['instrument_key']!=key or prev['kind']!=k or prev['start']!=start.isoformat()): fail('Dataset changed during refresh.',409)
+            present={r[0] for r in c.execute('SELECT date FROM candles WHERE user_id=? AND symbol=?',(uid,s))}
+            if not present.issubset(seen):fail('Provider response omitted previously stored dates; history preserved.',502)
             c.execute('DELETE FROM candles WHERE user_id=? AND symbol=?',(uid,s));c.executemany('INSERT INTO candles VALUES(?,?,?,?,?,?,?,?,?)',rows)
             c.execute('INSERT OR REPLACE INTO dataset_meta VALUES(?,?,?,?,?,?,?)',(uid,s,k,'upstox',key,start.isoformat(),now().isoformat()))
         return dict(symbol=s,count=len(rows),last=max(r[2] for r in rows),source=source)

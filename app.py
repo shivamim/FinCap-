@@ -46,7 +46,10 @@ async def protect(req,call_next):
     if req.method not in ('GET','HEAD','OPTIONS'):
         origin=req.headers.get('origin'); host=req.headers.get('host','')
         if origin and origin not in ((public_origin,) if PRIVATE else (f'http://{host}',f'https://{host}')): return JSONResponse({'detail':'Cross-origin request blocked'},403)
-        if int(req.headers.get('content-length','0'))>8_000_000: return JSONResponse({'detail':'File too large (8 MB max)'},413)
+        try: size=int(req.headers.get('content-length','0'))
+        except ValueError:return JSONResponse({'detail':'Invalid Content-Length'},400)
+        if size<0:return JSONResponse({'detail':'Invalid Content-Length'},400)
+        if size>8_000_000:return JSONResponse({'detail':'File too large (8 MB max)'},413)
     res=await call_next(req); res.headers['Cache-Control']='no-store';
     if PRIVATE:res.headers['Strict-Transport-Security']='max-age=31536000';
     res.headers['X-Content-Type-Options']='nosniff'; res.headers['X-Frame-Options']='DENY'; res.headers['Referrer-Policy']='no-referrer'; res.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"; return res
@@ -153,7 +156,10 @@ def groww(req:Request):
         request=urllib.request.Request('https://api.groww.in/v1/holdings/user',headers={'Accept':'application/json','Authorization':'Bearer '+token,'X-API-VERSION':'1.0'})
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self,*args,**kwargs):return None
-        with urllib.request.build_opener(NoRedirect).open(request,timeout=12) as r: data=json.load(r)
+        with urllib.request.build_opener(NoRedirect).open(request,timeout=12) as r:
+            raw=r.read(4_000_001)
+            if len(raw)>4_000_000:fail('Groww response exceeds size limit',502)
+            data=json.loads(raw)
         if data.get('status')!='SUCCESS': fail('Groww did not return successful holdings',502)
         rows=[dict(symbol=h['trading_symbol'],kind='Equity',quantity=h['quantity'],average=h['average_price'],mark=None,multiplier=1,mark_date=None,source='Groww read-only preview') for h in data['payload']['holdings'] if h['quantity']>0]
         return rows
@@ -234,6 +240,8 @@ deliver_alert=register_delivery(app,db,user,fail)
 def maintenance():
     operations_service["daily"]();settle_virtual();operations_service["strategy"]();collect_alerts();deliver_alert()
 market_service['set_maintenance'](maintenance)
+from final_release import register_final
+register_final(app,db,user,fail,sym,market_service)
 from security import register_security
 verify_mfa=register_security(app,db,user,fail,password,login_guard,DB)
 app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')

@@ -71,3 +71,17 @@ Optional browser smoke test: install Playwright locally (`npm install --no-save 
 
 ## V9: Personal automation completion
 Use **Data & paper automation** to opt into bounded daily refreshes for already-linked Upstox datasets, an isolated virtual strategy and generic Telegram notifications. The strategy defaults to disabled, has a separate fixed virtual cash account, requires fresh eligible research and unmodified historical inputs, and limits simulated allocations and open positions. It simulates entries and horizon exits using subsequent completed daily observations, never real orders. See [release guide](RELEASE_GUIDE.md) for constraints and deployment checks.
+
+## V10 personal release candidate
+
+The **Instrument catalog & readiness** page downloads and searches official Upstox BOD exchange records, registers selected instruments without overwriting existing aliases, and supports descriptive mutual-fund NAV history. The application still intentionally does not place live orders. Provider entitlements and historical data quality must be verified against your own account.
+
+Before exposing a private instance, provision your owner and run the local deployment preflight:
+
+```sh
+docker compose run --rm fincap python manage.py owner YOUR_EMAIL
+docker compose run --rm fincap python preflight.py
+docker compose up -d
+```
+
+The preflight reports no secrets and exits nonzero on missing required private deployment configuration. A green preflight is not a TLS/security or provider-access certification. See RELEASE_GUIDE.md.

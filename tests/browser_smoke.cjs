@@ -26,6 +26,10 @@ const path=require('path');
   await p.getByText('Enabled',{exact:true}).first().waitFor();
   await p.uncheck('#strenable');await p.click('#strategypolicy button');
   await p.getByText('Paused',{exact:true}).waitFor();
+  await p.click('[data-page=catalog]');
+  await p.getByText('Exchange instrument catalog',{exact:true}).waitFor();
+  await p.fill('#catalogq','DEMO');await p.click('#catalogsearch button');
+  await p.getByText('0 matches', {exact:false}).first().waitFor();
   if(errors.length)throw Error(errors.join('; '));
   console.log('Browser smoke test passed');
  } finally {await browser.close()}

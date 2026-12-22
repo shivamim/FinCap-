@@ -8,6 +8,7 @@ def backup(dest):
     path=Path(dest).expanduser().resolve()
     if path.exists() or path==DB.resolve():raise SystemExit('Choose a new backup filename.')
     path.parent.mkdir(parents=True,exist_ok=True)
+    fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600);os.close(fd)
     src=sqlite3.connect(DB);dst=sqlite3.connect(path)
     try:
         src.backup(dst)

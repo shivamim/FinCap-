@@ -335,6 +335,56 @@ class TestFlow(unittest.TestCase):
             deliver_alert();deliver_alert();sender.assert_called_once_with(creds['FINCAP_TELEGRAM_BOT_TOKEN'],creds['FINCAP_TELEGRAM_CHAT_ID'])
             self.assertEqual(a.get('/api/v9/delivery').json()['counts'],{'sent':1})
 
+    def test_v10_final_release(self):
+        from app import db,DB
+        from final_release import clean_catalog
+        from recovery import recover
+        from preflight import inspect
+        from unittest.mock import patch
+        import sqlite3
+        a=TestClient(app);b=TestClient(app)
+        with db() as c:c.execute('DELETE FROM auth_attempts')
+        self.assertEqual(a.post('/api/signup',json={'email':'final@example.com','password':'final-password'}).status_code,200)
+        self.assertEqual(b.post('/api/signup',json={'email':'final-other@example.com','password':'final-password'}).status_code,200)
+        item={'instrument_key':'NSE_EQ|INE002A01018','segment':'NSE_EQ','exchange':'NSE','instrument_type':'EQ','trading_symbol':'RELIANCE','name':'Fixture security','lot_size':1}
+        self.assertEqual(a.post('/api/v10/catalog/sync',json={'exchange':'NSE'}).status_code,403)
+        with patch.dict(os.environ,{'UPSTOX_OWNER_EMAIL':'final@example.com','UPSTOX_ACCESS_TOKEN':'mock'}),patch('final_release.download',return_value=[item,{**item,'instrument_type':'BE'}]):
+            self.assertEqual(a.post('/api/v10/catalog/sync',json={'exchange':'NSE'}).json()['count'],1)
+            self.assertEqual(a.post('/api/v10/catalog/sync',json={'exchange':'NSE'}).status_code,429)
+            self.assertEqual(b.get('/api/v10/catalog').json()['total'],0)
+        self.assertEqual(a.get('/api/v10/catalog?q=RELIANCE').json()['total'],1)
+        track={'instrument_key':item['instrument_key'],'alias':'NSE:RELIANCE','kind':'Equity'}
+        self.assertEqual(a.post('/api/v10/catalog/track',json=track).status_code,200)
+        self.assertEqual(a.post('/api/v10/catalog/track',json={**track,'alias':'DUP'}).status_code,409)
+        self.assertEqual(b.post('/api/v10/catalog/track',json=track).status_code,404)
+        start=(date.today()-timedelta(days=5)).isoformat()
+        second=(date.today()-timedelta(days=4)).isoformat()
+        payload={'candles':[[start+'T00:00:00+05:30',100,110,90,105,1000,0],[second+'T00:00:00+05:30',105,110,90,106,1000,0]]}
+        link={'symbol':'NSE:RELIANCE','instrument_key':item['instrument_key'],'kind':'Equity','start':start}
+        with patch.dict(os.environ,{'UPSTOX_OWNER_EMAIL':'final@example.com','UPSTOX_ACCESS_TOKEN':'mock'}),patch('v2.upstox_get',return_value=payload):
+            self.assertEqual(a.post('/api/v2/link',json=link).status_code,200)
+        with patch.dict(os.environ,{'UPSTOX_OWNER_EMAIL':'final@example.com','UPSTOX_ACCESS_TOKEN':'mock'}),patch('v2.upstox_get',return_value={'candles':payload['candles'][1:]}):
+            self.assertEqual(a.post('/api/v2/link',json=link).status_code,502)
+        self.assertEqual(next(x for x in a.get('/api/data').json() if x['symbol']=='NSE:RELIANCE')['count'],2)
+
+        rows=[dict(date='2024-01-01',open=100,high=100,low=100,close=100,volume=0),dict(date='2024-09-01',open=90,high=90,low=90,close=90,volume=0),dict(date='2025-01-01',open=110,high=110,low=110,close=110,volume=0)]
+        self.assertEqual(a.post('/api/data',json={'symbol':'NAVTEST','kind':'Mutual Fund','source':'Synthetic fixture','csv':csvdata(rows)}).status_code,200)
+        result=a.post('/api/v10/nav',json={'symbol':'NAVTEST'}).json()
+        self.assertAlmostEqual(result['total_return'],.1);self.assertAlmostEqual(result['max_drawdown'],-.1);self.assertTrue(result['synthetic'])
+        self.assertEqual(b.post('/api/v10/nav',json={'symbol':'NAVTEST'}).status_code,400)
+        self.assertEqual(a.get('/api/v10/readiness').json()['catalog_instruments'],1)
+        self.assertEqual(a.get('/static/final-release.js').status_code,200)
+        with tempfile.TemporaryDirectory() as d:
+            backup=Path(d)/'backup.sqlite3';destination=Path(d)/'restored.sqlite3'
+            src=sqlite3.connect(DB);dst=sqlite3.connect(backup);src.backup(dst);dst.close();src.close()
+            recover(backup,destination)
+            with sqlite3.connect(destination) as c:
+                self.assertEqual(c.execute('SELECT count(*) FROM sessions').fetchone()[0],0)
+                self.assertEqual(c.execute('SELECT count(*) FROM agent_schedules').fetchone()[0],0)
+                self.assertEqual(c.execute('SELECT count(*) FROM exchange_catalog').fetchone()[0],1)
+            with self.assertRaises(ValueError):recover(backup,destination)
+            result=inspect({},destination);self.assertFalse(result['configuration_ready'])
+            self.assertTrue(any(i['check']=='database consistency' and i['status']=='ok' for i in result['checks']))
     def test_insufficient(self):
         with self.assertRaises(ValueError):analyze(dataset()[:10])
 if __name__=='__main__':unittest.main()
