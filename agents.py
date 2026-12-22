@@ -122,9 +122,10 @@ def register_v3(app,db,user,fail,sym,v2):
             else:refresh_state='stored data'
             source=rows[-1]['source'] if rows else '';anchor=rows[-1]['date'] if rows else None;age=(utcnow().astimezone(IST).date()-date.fromisoformat(anchor)).days if anchor else None
             gaps=sum((date.fromisoformat(b['date'])-date.fromisoformat(a['date'])).days>7 for a,b in zip(rows,rows[1:]))
+            jumps=sum(abs(b['close']/a['close']-1)>.30 for a,b in zip(rows,rows[1:]))
             cash=bool(meta and meta['kind'] in ('Equity','ETF'));demo=synthetic(source)
-            data_ok=bool(rows and age is not None and 0<age<=7 and not demo and cash and gaps==0 and not refresh_state.startswith(('refresh failed','provider token')))
-            put('data','ok' if data_ok else 'review',{'source':source,'as_of':anchor,'rows':len(rows),'kind':meta['kind'] if meta else 'Unclassified','calendar_age_days':age,'gaps_over_7_days':gaps,'refresh':refresh_state,'synthetic':demo,'note':'Calendar gaps are heuristic; corporate actions, completeness and adjustment convention not independently verified.'},f'{len(rows)} candles; {refresh_state}')
+            data_ok=bool(rows and age is not None and 0<age<=7 and not demo and cash and gaps==0 and jumps==0 and not refresh_state.startswith(('refresh failed','provider token')))
+            put('data','ok' if data_ok else 'review',{'source':source,'as_of':anchor,'rows':len(rows),'kind':meta['kind'] if meta else 'Unclassified','calendar_age_days':age,'gaps_over_7_days':gaps,'large_price_jumps':jumps,'refresh':refresh_state,'synthetic':demo,'note':'Calendar gaps are heuristic; corporate actions, completeness and adjustment convention not independently verified.'},f'{len(rows)} candles; {refresh_state}')
             tech=technical(rows);put('technical',tech['status'],tech,'Trailing technical indicators' if tech['status']=='ok' else tech['reason'])
             context={'ratios':[],'news':[],'errors':[]}
             if cfg['fetch_context'] and meta and meta['provider']=='upstox' and token:

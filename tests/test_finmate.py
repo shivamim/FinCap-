@@ -190,6 +190,86 @@ class TestFlow(unittest.TestCase):
                 if result['status'] in ('completed','failed'):break
                 time.sleep(.2)
             self.assertEqual(result['status'],'completed',result)
+    def test_v4_v8_release(self):
+        from app import market_service,settle_virtual,db,collect_alerts
+        from unittest.mock import patch
+        from datetime import datetime,timezone
+        from security import totp
+        import time
+        a=TestClient(app);b=TestClient(app)
+        self.assertEqual(a.post('/api/signup',json={'email':'release@example.com','password':'release-password'}).status_code,200)
+        self.assertEqual(b.post('/api/signup',json={'email':'otherrelease@example.com','password':'release-password'}).status_code,200)
+        universe='symbol,instrument_key,kind,sector,source\nMOCK4,NSE_EQ|INE002A01018,Equity,Test,Mock fixture'
+        self.assertEqual(a.post('/api/v4/universe',json={'csv':universe}).status_code,200)
+        self.assertEqual(b.get('/api/v4/universe').json()['total'],0)
+        dt=(date.today()-timedelta(days=2)).isoformat()
+        def provider(path,token):
+            if path.startswith('/v3/historical-candle/'):return {'candles':[[dt+'T00:00:00+05:30',100,110,99,105,10000,0]]}
+            if path.startswith('/v3/market-quote/ltp'):return {'NSE_EQ:MOCK4':{'instrument_token':'NSE_EQ|INE002A01018','last_price':105,'cp':103,'volume':10000}}
+            if 'corporate-actions' in path:return [{'type':'dividend'}]
+            if '/market/holidays' in path:return []
+            if '/option/chain' in path:return [{'strike_price':100,'expiry':date.today().isoformat()}]
+            raise AssertionError(path)
+        with patch.dict(os.environ,{'UPSTOX_OWNER_EMAIL':'release@example.com','UPSTOX_ACCESS_TOKEN':'mock-token'}),patch('v2.upstox_get',side_effect=provider):
+            self.assertEqual(a.post('/api/v4/refresh',json={'symbols':['MOCK4'],'start':dt}).json()['queued'],1)
+            self.assertTrue(market_service['step']())
+            self.assertEqual(a.get('/api/v4/tasks').json()[0]['status'],'completed')
+            self.assertEqual(a.post('/api/v4/quotes',json={'symbols':['MOCK4']}).json()['quotes'][0]['price'],105)
+            self.assertEqual(b.post('/api/v4/quotes',json={'symbols':['MOCK4']}).status_code,403)
+            self.assertEqual(a.post('/api/v4/actions',json={'symbol':'MOCK4'}).status_code,200)
+            self.assertEqual(a.get('/api/v4/calendar').status_code,200)
+            self.assertEqual(a.post('/api/v4/options',json={'instrument_key':'NSE_INDEX|Nifty 50','expiry':date.today().isoformat()}).status_code,200)
+        self.assertEqual(a.post('/api/v4/quality',json={'symbol':'MOCK4'}).json()['rows'],1)
+        self.assertEqual(a.post('/api/v5/options',json={'spot':100,'strike':100,'days':30,'volatility':.25,'rate':.06,'dividend':0,'side':'CALL'}).status_code,200)
+        self.assertEqual(a.post('/api/v5/futures',json={'spot':100,'future':101,'days':30,'lot':5}).json()['contract_notional'],505)
+        self.assertEqual(a.post('/api/v6/dcf',json={'fcf':1000,'growth':.08,'discount':.12,'terminal':.04,'net_debt':0,'shares':100,'years':5}).status_code,200)
+        self.assertEqual(a.post('/api/v6/dcf',json={'fcf':1000,'growth':.08,'discount':.04,'terminal':.04,'net_debt':0,'shares':100,'years':5}).status_code,400)
+        self.assertEqual(a.post('/api/v6/macro',json={'series':'CPI','observation_date':dt,'published_date':dt,'value':5,'unit':'percent','source':'Mock fixture'}).status_code,200)
+        self.assertEqual(b.get('/api/v6/macro').json(),[])
+        for s in ['LEDGER','BENCH']:
+            self.assertEqual(a.post('/api/data',json={'symbol':s,'source':'Fixture provider','kind':'Equity','csv':csvdata(dataset())}).status_code,200)
+        self.assertEqual(a.post('/api/v5/compare',json={'symbol':'LEDGER','benchmark':'BENCH','horizon':5}).status_code,200)
+        self.assertEqual(a.post('/api/v6/allocation',json={'symbols':['LEDGER','BENCH']}).status_code,400) # stale fixture cannot support allocation
+        e={'external_id':'deposit','date':dt,'type':'DEPOSIT','amount':10000}
+        self.assertEqual(a.post('/api/v6/ledger',json=e).status_code,200)
+        self.assertEqual(a.post('/api/v6/ledger',json=e).status_code,409)
+        buy={'external_id':'buy','date':dt,'type':'BUY','symbol':'LEDGER','quantity':10,'price':100,'fee':10}
+        self.assertEqual(a.post('/api/v6/ledger',json=buy).status_code,200)
+        self.assertEqual(a.post('/api/v6/ledger',json={**buy,'external_id':'invalid','quantity':1000}).status_code,400)
+        sell={'external_id':'sell','date':dt,'type':'SELL','symbol':'LEDGER','quantity':5,'price':120,'fee':5}
+        self.assertEqual(a.post('/api/v6/ledger',json=sell).status_code,200)
+        ledger=a.get('/api/v6/ledger').json()
+        self.assertEqual(ledger['positions'][0]['quantity'],5);self.assertEqual(ledger['realized'],90)
+        self.assertEqual(b.get('/api/v6/ledger').json()['cash'],0)
+        self.assertEqual(a.post('/api/v2/paper/start',json={'amount':10000}).status_code,200)
+        # Prospective order uses future open observed only after creation.
+        issue=datetime.combine(date.today()-timedelta(days=1),datetime.min.time(),timezone.utc)
+        entry=(date.today()-timedelta(days=1)).isoformat()
+        row=dict(date=dt,open=100,high=110,low=99,close=105,volume=10000)
+        self.assertEqual(a.post('/api/data',json={'symbol':'VIRT','kind':'Equity','source':'Fixture non-market test','csv':csvdata([row])}).status_code,200)
+        with patch('execution.now',return_value=issue):
+            order=a.post('/api/v7/orders',json={'reference':'nextopen','symbol':'VIRT','side':'BUY','quantity':5,'fee_bps':25,'slippage_bps':10,'confirmed':True})
+            self.assertEqual(order.status_code,200,order.text)
+        self.assertEqual(a.post('/api/data',json={'symbol':'VIRT','source':'Fixture non-market test','kind':'Equity','csv':csvdata([row,{**row,'date':entry,'open':102}])}).status_code,200)
+        self.assertEqual(a.post('/api/v7/settle').json()['filled'],1)
+        self.assertEqual(a.post('/api/v7/settle').json()['filled'],0)
+        self.assertEqual(a.get('/api/v7/orders').json()[0]['status'],'filled')
+        self.assertEqual(b.get('/api/v7/orders').json(),[])
+        collect_alerts();collect_alerts()
+        inbox=a.get('/api/v8/alerts').json()
+        self.assertEqual(sum(x['title']=='Virtual order filled' for x in inbox),1)
+        self.assertEqual(b.get('/api/v8/alerts').json(),[])
+        self.assertEqual(a.post('/api/v8/alerts/read').status_code,200)
+        self.assertTrue(all(x['seen'] for x in a.get('/api/v8/alerts').json()))
+        self.assertEqual(a.get('/healthz').status_code,200);self.assertEqual(a.get('/readyz').status_code,200)
+        self.assertEqual(a.get('/static/release.js').status_code,200)
+        sec=a.post('/api/v8/mfa/start',json={'password':'release-password'}).json()['secret']
+        base=int(time.time())//30
+        self.assertEqual(a.post('/api/v8/mfa/enable',json={'password':'release-password','code':totp(sec,base)}).status_code,200)
+        self.assertTrue(a.get('/api/v8/status').json()['mfa_enabled'])
+        self.assertEqual(a.post('/api/logout').status_code,200)
+        self.assertEqual(a.post('/api/login',json={'email':'release@example.com','password':'release-password','code':totp(sec,base)}).status_code,401)
+        self.assertEqual(a.post('/api/login',json={'email':'release@example.com','password':'release-password','code':totp(sec,base+1)}).status_code,200)
     def test_insufficient(self):
         with self.assertRaises(ValueError):analyze(dataset()[:10])
 if __name__=='__main__':unittest.main()

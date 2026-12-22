@@ -5,23 +5,33 @@ from contextlib import contextmanager,asynccontextmanager
 from fastapi import FastAPI,Request,HTTPException
 from fastapi.responses import FileResponse,JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel
 from engine import analyze
 ROOT=Path(__file__).parent; DB=Path(os.getenv('FINMATE_DB',str(ROOT/'data'/'finmate.sqlite3'))); DB.parent.mkdir(parents=True,exist_ok=True)
 @asynccontextmanager
 async def lifespan(app):
-    agent_service['startup']()
+    if PRIVATE:
+        with db() as c:c.execute('DELETE FROM sessions')
+    agent_service['startup']();market_service['startup']()
     try:yield
-    finally:agent_service['shutdown']()
+    finally:market_service['shutdown']();agent_service['shutdown']()
 app=FastAPI(title='FinCap AI',docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
+PRIVATE=os.getenv('FINCAP_PRIVATE_MODE')=='1'
+if PRIVATE:
+    public_origin=os.getenv('FINCAP_PUBLIC_ORIGIN','')
+    if not re.fullmatch(r'https://[A-Za-z0-9.-]+(?::[0-9]+)?',public_origin) or os.getenv('FINMATE_HTTPS')!='1' or not os.getenv('FINCAP_OWNER_EMAIL'):
+        raise RuntimeError('Private deployment requires HTTPS origin, secure-cookie setting and owner email')
+    app.add_middleware(TrustedHostMiddleware,allowed_hosts=[public_origin.split('://')[1].split(':')[0],'localhost','127.0.0.1'])
 @contextmanager
 def db():
-    c=sqlite3.connect(DB,timeout=15); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON')
+    c=sqlite3.connect(DB,timeout=15); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); c.execute('PRAGMA busy_timeout=15000')
     try:
         yield c; c.commit()
     except: c.rollback(); raise
     finally: c.close()
 with db() as c:
+    c.execute('PRAGMA journal_mode=WAL')
     c.executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,expires INTEGER);
     CREATE TABLE IF NOT EXISTS holdings(id INTEGER PRIMARY KEY,user_id INTEGER REFERENCES users(id),symbol TEXT,kind TEXT,quantity REAL,average REAL,mark REAL,multiplier REAL,mark_date TEXT,source TEXT);
@@ -35,24 +45,29 @@ KINDS=['Equity','ETF','Mutual Fund','Futures','Options','Commodity','Index','Oth
 async def protect(req,call_next):
     if req.method not in ('GET','HEAD','OPTIONS'):
         origin=req.headers.get('origin'); host=req.headers.get('host','')
-        if origin and origin not in (f'http://{host}',f'https://{host}'): return JSONResponse({'detail':'Cross-origin request blocked'},403)
+        if origin and origin not in ((public_origin,) if PRIVATE else (f'http://{host}',f'https://{host}')): return JSONResponse({'detail':'Cross-origin request blocked'},403)
         if int(req.headers.get('content-length','0'))>8_000_000: return JSONResponse({'detail':'File too large (8 MB max)'},413)
-    res=await call_next(req); res.headers['Cache-Control']='no-store'; res.headers['X-Content-Type-Options']='nosniff'; res.headers['X-Frame-Options']='DENY'; res.headers['Referrer-Policy']='no-referrer'; res.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"; return res
+    res=await call_next(req); res.headers['Cache-Control']='no-store';
+    if PRIVATE:res.headers['Strict-Transport-Security']='max-age=31536000';
+    res.headers['X-Content-Type-Options']='nosniff'; res.headers['X-Frame-Options']='DENY'; res.headers['Referrer-Policy']='no-referrer'; res.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"; return res
 
 def fail(msg,status=400): raise HTTPException(status,msg)
 def user(req):
     token=req.cookies.get('finmate_session',''); digest=hashlib.sha256(token.encode()).hexdigest()
     with db() as c: row=c.execute('SELECT users.id,email FROM sessions JOIN users ON user_id=users.id WHERE token=? AND expires>?',(digest,int(time.time()))).fetchone()
-    if not row: fail('Please sign in',401)
+    if not row or PRIVATE and row['email']!=os.getenv('FINCAP_OWNER_EMAIL','').strip().lower(): fail('Please sign in',401)
     return dict(row)
 def password(p,salt=None):
     salt=salt or secrets.token_hex(16); return salt+'$'+hashlib.pbkdf2_hmac('sha256',p.encode(),bytes.fromhex(salt),600000).hex()
-class Credentials(BaseModel): email:str; password:str
+class Credentials(BaseModel): email:str; password:str; code:str=''
 attempts={}
 def login_guard(req):
-    k=req.client.host if req.client else 'local'; now=time.time(); a=[t for t in attempts.get(k,[]) if now-t<60]; attempts[k]=a
-    if len(a)>=10: fail('Too many attempts. Try again in a minute.',429)
-    a.append(now)
+    import time as _time
+    k=hashlib.sha256((req.client.host if req.client else 'local').encode()).hexdigest(); now=int(_time.time())
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE');c.execute('DELETE FROM auth_attempts WHERE at<?',(now-60,))
+        if c.execute('SELECT count(*) FROM auth_attempts WHERE ip_hash=?',(k,)).fetchone()[0]>=20:fail('Too many attempts. Try again in a minute.',429)
+        c.execute('INSERT INTO auth_attempts VALUES(?,?)',(k,now))
 def session(uid,email):
     raw=secrets.token_urlsafe(32); digest=hashlib.sha256(raw.encode()).hexdigest()
     with db() as c:
@@ -60,6 +75,7 @@ def session(uid,email):
     res=JSONResponse({'email':email}); res.set_cookie('finmate_session',raw,httponly=True,samesite='strict',secure=os.getenv('FINMATE_HTTPS')=='1',max_age=86400*7); return res
 @app.post('/api/signup')
 def signup(data:Credentials,req:Request):
+    if PRIVATE:fail('Public signup disabled; use local owner setup.',403)
     login_guard(req); e=data.email.strip().lower(); p=data.password
     if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',e) or len(e)>254 or not 10<=len(p)<=128: fail('Valid email and password of 10–128 characters required')
     try:
@@ -69,9 +85,10 @@ def signup(data:Credentials,req:Request):
 @app.post('/api/login')
 def login(data:Credentials,req:Request):
     login_guard(req); e=data.email.strip().lower()
-    if len(data.password)>128: fail('Invalid credentials',401)
+    if len(data.password)>128 or PRIVATE and e!=os.getenv('FINCAP_OWNER_EMAIL','').strip().lower(): fail('Invalid credentials',401)
     with db() as c: row=c.execute('SELECT * FROM users WHERE email=?',(e,)).fetchone()
     if not row or not hmac.compare_digest(row['password'],password(data.password,row['password'].split('$')[0])): fail('Invalid credentials',401)
+    verify_mfa(row['id'],data.code)
     return session(row['id'],e)
 @app.post('/api/logout')
 def logout(req:Request):
@@ -134,7 +151,9 @@ def groww(req:Request):
     if not token: fail('Set GROWW_ACCESS_TOKEN on your local server first. CSV and manual entry remain available.')
     try:
         request=urllib.request.Request('https://api.groww.in/v1/holdings/user',headers={'Accept':'application/json','Authorization':'Bearer '+token,'X-API-VERSION':'1.0'})
-        with urllib.request.urlopen(request,timeout=12) as r: data=json.load(r)
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,*args,**kwargs):return None
+        with urllib.request.build_opener(NoRedirect).open(request,timeout=12) as r: data=json.load(r)
         if data.get('status')!='SUCCESS': fail('Groww did not return successful holdings',502)
         rows=[dict(symbol=h['trading_symbol'],kind='Equity',quantity=h['quantity'],average=h['average_price'],mark=None,multiplier=1,mark_date=None,source='Groww read-only preview') for h in data['payload']['holdings'] if h['quantity']>0]
         return rows
@@ -198,6 +217,21 @@ from v2 import register
 v2_run=register(app,db,user,fail,sym,kind,num,day)
 from agents import register_v3
 agent_service=register_v3(app,db,user,fail,sym,v2_run)
+from market import register_market
+market_service=register_market(app,db,user,fail,sym,kind,v2_run)
+from intelligence import register_intelligence
+register_intelligence(app,db,user,fail,sym,v2_run)
+from accounting import register_accounting
+register_accounting(app,db,user,fail,sym,v2_run)
+from execution import register_execution
+settle_virtual=register_execution(app,db,user,fail,sym)
+from alerts import register_alerts
+collect_alerts=register_alerts(app,db,user,fail)
+def maintenance():
+    settle_virtual();collect_alerts()
+market_service['set_maintenance'](maintenance)
+from security import register_security
+verify_mfa=register_security(app,db,user,fail,password,login_guard,DB)
 app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
 @app.get('/')
 def index():return FileResponse(ROOT/'static'/'index.html')

@@ -1,0 +1,8 @@
+# Replace fincap.example.com with your domain and keep port 8000 bound to loopback.
+# Run Caddy on the host, not on the public app container.
+fincap.example.com {
+    request_body {
+        max_size 8MB
+    }
+    reverse_proxy 127.0.0.1:8000
+}

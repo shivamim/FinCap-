@@ -1,0 +1,10 @@
+.git
+.env
+data/
+*.sqlite*
+.venv
+__pycache__
+**/__pycache__
+tests/
+examples/
+*.zip

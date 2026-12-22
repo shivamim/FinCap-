@@ -1,0 +1,64 @@
+# FinCap V4–V8 release candidate
+
+This release extends the existing V1–V3 local database in place. The scope is a **private, personal research and paper-trading workstation**. It is a deployable candidate, not a certified trading platform, not a promise of exact predictions, and not a public financial data service. No broker order endpoint is implemented. Keep real execution manual in Groww.
+
+## Start locally now
+
+1. Back up your existing `data/finmate.sqlite3` using `python manage.py backup backups/pre-v8.sqlite3`, or stop the old app and copy the entire data directory. Restore only with the application stopped; never overwrite your only copy. Backups contain sensitive financial records and MFA credentials.
+2. Pull the main branch. On Windows run start_windows.bat; on macOS/Linux run start.sh. Visit http://127.0.0.1:8000.
+3. Configure your private Upstox Analytics Token and owner email in the launch shell (see V2_GUIDE.md). It is free and read-only, but the account and provider data rights are required. Groww holdings preview remains optional. To turn on MFA, Operations & security > generate secret > enter it in your personal TOTP authenticator > confirm fresh code. Keep the current recovery method available.
+4. Data connection and Market terminal: import legally sourced instrument master CSV (examples/universe_template.csv is illustrative; expand using the provider's official instrument file/search). Queue selected historical downloads, then inspect data quality and corporate actions. The provider snapshot quote arrival time is not a trade timestamp. Data refresh is durable and one task at a time, up to 100 per request; retry failures manually. No WebSocket live feed or pre-populated Nifty 500 list is bundled.
+5. Agent command center schedules V3 ten-agent research per selected group; large price jumps/gaps block quality gate. Asset intelligence adds independent common-date benchmark comparison and price-return analytics, model outcome audit, Black–Scholes scenario pricing/Greeks, futures basis, DCF sensitivity, macro point-in-time entries, sector aggregates and hypothetical inverse-volatility allocation. Macro, FII/DII, FCF and assumptions must be entered from verified sources; not auto-ingested. NAVs can be imported as consistently defined daily series, not executable intraday prices or a validated fund model. Source claims and corporate-action adjustments are not independently verified.
+6. Investment ledger is separate from the simple holdings snapshot: record deposits, actual buy/sell, withdrawals, dividends and fees with unique references. FIFO and cash replay reject negative balance or overselling. Reconcile with the manually entered or Groww preview snapshot. XIRR uses available recent marked positions; absent/stale marks suppress total equity/XIRR. This is not broker-certified P&L or tax reporting. Corporate-action ledger adjustments and direct broker transaction sync are not implemented.
+7. Paper trading: initialize the existing virtual account. Virtual orders adds an explicit prospective order ticket. A worker reconciles each pending order when later completed candles appear. Simulated fill = next observed post-issue regular session's open ± user slippage, fees, conservative 1% observed-volume cap, available cash and units. No real fills, no leverage, no options execution, no partial fills or exchange-verified special session handling. Revisions invalidate pending orders. No automated strategy-to-order submission; the worker executes only confirmed **virtual** requests. V2 manual paper fills remain recorded separately in shared virtual funds.
+8. Operations & security shows job counts, security events, local notification inbox and MFA/password tools. Worker runs only while the local server is alive. No automatic external Telegram/email notifications.
+
+## Private Docker deployment candidate
+
+Docker runs a single non-root application process with a persistent SQLite named volume, readonly container filesystem, local port binding, health checks, and no capabilities. It has **not been built/run in the current build environment**, because Docker is unavailable there. Use the steps below on the target host. Keep app private; do not deploy as public multi-user service with your personal API token.
+
+1. Copy `.env.example` to `.env`; fill only your local secrets. Do not commit or send the file. For laptop Docker use defaults (private mode 0, no HTTPS). Run:
+   ```sh
+   docker compose build
+   docker compose up -d
+   docker compose ps
+   ```
+   Open http://127.0.0.1:8000. Optional Ollama's localhost endpoint inside the Docker container does not reach your host model by default; use the native server for local model inference until you configure a trusted isolated local model network.
+2. For a real private HTTPS deployment use a trusted host with DNS, reverse proxy, firewall and protected data volume. Set in `.env`:
+   ```dotenv
+   FINCAP_PRIVATE_MODE=1
+   FINMATE_HTTPS=1
+   FINCAP_PUBLIC_ORIGIN=https://your-real-domain
+   FINCAP_OWNER_EMAIL=your-private-email
+   ```
+   The domain must be the exact HTTPS origin. Before starting the app, create/recover the owner from the host:
+   ```sh
+   docker compose run --rm fincap python manage.py owner your-private-email
+   ```
+   Set a strong password and enroll TOTP in the terminal. Do not share the printed secret. This command requires trusted host access, deletes old sessions and enables MFA. Private deployment rejects public signup and other email logins; owner MFA is required. Restart the app:
+   ```sh
+   docker compose up -d
+   ```
+   Configure an HTTPS reverse proxy on the host (deploy/Caddyfile.example is an example; adapt and verify independently). Do not publish the backend port on the internet. Proxy caps HTTP request size; firewall limits administration. Health check is local and exposes no personal data. Secure cookies and HSTS are enabled in private mode. A private owner may only disable/recover MFA via trusted local management.
+3. Backup from the running container (SQLite online backup, integrity check, new destination only):
+   ```sh
+   docker compose exec fincap python manage.py backup /app/data/verified-backup.sqlite3
+   docker compose cp fincap:/app/data/verified-backup.sqlite3 ./verified-backup.sqlite3
+   ```
+   Encrypt and store the backup outside the repository. To restore, stop the app, retain current database and WAL separately, replace with validated backup in the volume using trusted local administration, then restart. Test restore on a disposable environment before real migration.
+4. Single-process design only. SQLite WAL, persistent queues, conservative provider access and bounded batch sizes suit personal/local use, not a multi-tenant institutional workload. Upgrade to managed storage/job infrastructure before scaling. TOTP secrets and financial records reside in SQLite, not encrypted at app level. Use OS/disk encryption and restricted permissions. No independent security penetration test yet.
+
+## Test and release gate
+
+Run `python -m pip install -r requirements.txt httpx` and `sh scripts/check.sh` (or equivalent separate unittest and Node syntax checks). GitHub CI config runs checks and Docker build if allowed by repository workflow permissions; a workflow run must actually pass on GitHub before treating container build as verified. Current local checks exercise account isolation, V3 worker/schedule, queued fake provider history/quotes/chain/actions, option and DCF math, point-in-time macro observations, FIFO ledger and paper order settlement, MFA and replay rejection. Provider calls are mocked, not authenticated against your accounts. Full Chromium/browser interaction and Docker running are not verified in this environment.
+
+### Checklist before relying on the platform
+- [ ] Test target-host HTTPS, owner enrollment, session restrictions, backup and restore.
+- [ ] Configure and verify actual market-data credentials against your account.
+- [ ] Verify adjusted OHLCV, actual exchange sessions, symbol identity, fundamental publication dates and legitimate source coverage.
+- [ ] Test realistic paper fills, liquidity, expenses and failure handling; model auditor must accumulate true prospective forecasts.
+- [ ] Assess independent benchmark and calibration on real samples; no prediction accuracy promise.
+- [ ] Review broker/data licensing, security and recovery. Do not share Upstox private data; do not enable real order execution.
+- [ ] Independently inspect all browser screens and worker behavior under load and outage.
+
+This candidate implements functional parts across V4–V8, not every institutional or asset-specific feature. Remaining scope includes verified whole-market ingest and WebSocket streaming, complete point-in-time fundamentals and corporate-action adjustment, automated macro flows, derivative/NAV-specific predictive models, autonomous strategy-to-paper order generation, external notifications, real cash reconciliation, regulatory/tax-grade accounting, cloud operations and independent security audit. Neither real data performance nor production UAT can be completed without your target environment, provider account access and elapsed forward validation time.

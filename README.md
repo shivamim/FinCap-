@@ -1,4 +1,6 @@
-# FinCap / FinMate AI V3
+# FinCap / FinMate AI V8 Release Candidate
+
+**[Release guide: V4–V8 operations and deployment](RELEASE_GUIDE.md).** This is a private production-oriented candidate; verified real-market credentials, prospective performance and target-host testing are release gates.
 
 **Start with [V3_GUIDE.md](V3_GUIDE.md)** for the agent command center, persistent scheduled research, calibrated ensemble, journal, and optional local AI companion.
 

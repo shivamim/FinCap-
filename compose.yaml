@@ -1,0 +1,22 @@
+services:
+  fincap:
+    build: .
+    env_file:
+      - .env
+    environment:
+      FINMATE_DB: /app/data/finmate.sqlite3
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - fincap-data:/app/data
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+volumes:
+  fincap-data:
