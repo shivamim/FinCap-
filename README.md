@@ -85,3 +85,8 @@ docker compose up -d
 ```
 
 The preflight reports no secrets and exits nonzero on missing required private deployment configuration. A green preflight is not a TLS/security or provider-access certification. See RELEASE_GUIDE.md.
+
+## V11: critical 14-stage AI research pipeline
+The original ten stages are joined by market regime detection, independent quantitative challenger, prospective learning/drift monitor, and master orchestrator. The same policy governs manual and scheduled research. All gates must pass before a **positive research candidate** is produced, and V11-authorized jobs alone can create or settle new automated virtual entries. The optional local language model explains evidence; it cannot override the policy.
+
+For prospective daily forecasts, link and regularly refresh the official Nifty 50 index (NSE_INDEX|Nifty 50), choose a pre-market weekday schedule (default 08:15 IST) and enable provider context. Existing schedules are preserved and should be reviewed manually. Collect at least 30 nonoverlapping forward observations per symbol/horizon/model. Until then, research reports and raw scores still appear, but the challenger/orchestrator may intentionally abstain. No automated model promotion, real-money execution or promise of predictive accuracy.

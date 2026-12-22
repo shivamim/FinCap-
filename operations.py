@@ -5,6 +5,7 @@ from fastapi import Request
 from pydantic import BaseModel, Field
 from v2 import IST, fingerprint, synthetic
 from execution import paise
+from critical_agents import POLICY_VERSION
 
 def now(): return datetime.now(timezone.utc)
 def bars(c,uid,s):
@@ -85,6 +86,14 @@ def register_operations(app,db,user,fail,sym,market):
         return {'ok':True}
     def queue(c,p,s,rows,side,quantity,budget,horizon,job=None):
         c.execute("INSERT INTO strategy_orders(user_id,symbol,side,job_id,issued,anchor,prefix_hash,qty,budget,horizon,status) VALUES(?,?,?,?,?,?,?,?,?,?,'pending')",(p['user_id'],s,side,job,now().isoformat(),rows[-1]['date'],fingerprint(rows),quantity,budget,horizon))
+    def approved_job(c,uid,job_id,s):
+        job=c.execute("SELECT result FROM agent_jobs WHERE user_id=? AND id=? AND status='completed'",(uid,job_id)).fetchone()
+        if not job:return False
+        for item in json.loads(job['result'] or '{}').get('reports',[]):
+            if item.get('symbol')!=s:continue
+            a=item.get('agents',{});gate=a.get('orchestrator',{});decision=a.get('decision',{}).get('evidence',{})
+            return gate.get('status')=='ok' and gate.get('evidence',{}).get('policy_version')==POLICY_VERSION and not gate.get('evidence',{}).get('blockers') and decision.get('status')=='RESEARCH CANDIDATE / HUMAN REVIEW' and not decision.get('blockers')
+        return False
     def strategy():
         t=now();today=t.astimezone(IST).date()
         with db() as c:
@@ -96,7 +105,8 @@ def register_operations(app,db,user,fail,sym,market):
                     issued=datetime.fromisoformat(r['issued'])
                     candidates=[b for b in rows if b['date']>r['anchor'] and date.fromisoformat(b['date'])<today and datetime.combine(date.fromisoformat(b['date']),time(9,15),IST)>issued]
                     reason=None
-                    if not prefix or fingerprint(prefix)!=r['prefix_hash']:reason='Historical data changed'
+                    if r['side']=='BUY' and not approved_job(c,uid,r['job_id'],r['symbol']):reason='Research job does not pass the current V11 orchestration policy'
+                    elif not prefix or fingerprint(prefix)!=r['prefix_hash']:reason='Historical data changed'
                     elif not candidates:
                         if t-issued>timedelta(days=10):reason='No eligible completed session within deadline'
                         else:continue
@@ -131,7 +141,7 @@ def register_operations(app,db,user,fail,sym,market):
                         if c.execute('SELECT 1 FROM strategy_review WHERE user_id=? AND job_id=? AND symbol=?',(uid,job['id'],s)).fetchone():continue
                         a=report['agents'];d=a['decision']['evidence'];m=a['prediction']['evidence'];data=a['data']['evidence'];rows=bars(c,uid,s)
                         reason='Research gates not met'
-                        if d.get('status')=='RESEARCH CANDIDATE / HUMAN REVIEW' and not d.get('blockers') and m.get('eligible') and m.get('signal')=='POSITIVE RESEARCH CANDIDATE' and m.get('score',0)>=p['min_score'] and a['data']['status']=='ok' and data.get('kind') in ('Equity','ETF') and rows and c.execute("SELECT 1 FROM dataset_meta WHERE user_id=? AND symbol=? AND provider='upstox' AND kind IN ('Equity','ETF')",(uid,s)).fetchone() and rows[-1]['source'].startswith('Upstox V3 daily / ') and not synthetic(rows[-1]['source']) and 0<(today-date.fromisoformat(rows[-1]['date'])).days<=7 and rows[-1]['date']==m.get('as_of'):
+                        if a.get('orchestrator',{}).get('status')=='ok' and a.get('orchestrator',{}).get('evidence',{}).get('policy_version')==POLICY_VERSION and not a['orchestrator']['evidence'].get('blockers') and d.get('status')=='RESEARCH CANDIDATE / HUMAN REVIEW' and not d.get('blockers') and m.get('eligible') and m.get('signal')=='POSITIVE RESEARCH CANDIDATE' and m.get('score',0)>=p['min_score'] and a['data']['status']=='ok' and data.get('kind') in ('Equity','ETF') and rows and c.execute("SELECT 1 FROM dataset_meta WHERE user_id=? AND symbol=? AND provider='upstox' AND kind IN ('Equity','ETF')",(uid,s)).fetchone() and rows[-1]['source'].startswith('Upstox V3 daily / ') and not synthetic(rows[-1]['source']) and 0<(today-date.fromisoformat(rows[-1]['date'])).days<=7 and rows[-1]['date']==m.get('as_of'):
                             prediction=c.execute('SELECT prefix_hash FROM predictions WHERE user_id=? AND symbol=? AND anchor=? AND horizon=? AND score=? AND version=? AND issued<=? ORDER BY id DESC LIMIT 1',(uid,s,m['as_of'],m['horizon'],m['score'],m.get('version'),job['finished'])).fetchone()
                             slots=c.execute('SELECT count(*) FROM strategy_positions WHERE user_id=?',(uid,)).fetchone()[0]+c.execute("SELECT count(*) FROM strategy_orders WHERE user_id=? AND side='BUY' AND status='pending'",(uid,)).fetchone()[0]
                             reserved=c.execute("SELECT coalesce(sum(budget),0) FROM strategy_orders WHERE user_id=? AND side='BUY' AND status='pending'",(uid,)).fetchone()[0]

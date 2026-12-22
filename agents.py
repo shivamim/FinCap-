@@ -5,8 +5,9 @@ from fastapi import Request,HTTPException
 from pydantic import BaseModel,Field
 from v2 import IST, fingerprint, synthetic
 from ensemble import ensemble, VERSION
+from critical_agents import POLICY_VERSION,market_regime,quantitative_research,adaptive_learning,orchestrate
 log=logging.getLogger('fincap.agents')
-STAGES=['data','technical','fundamental','news','sentiment','prediction','validation','portfolio_risk','decision','report']
+STAGES=['data','technical','fundamental','news','sentiment','prediction','validation','market_regime','quantitative_research','adaptive_learning','portfolio_risk','orchestrator','decision','report']
 def utcnow():return datetime.now(timezone.utc)
 class JobConfig(BaseModel):
     symbols:list[str]=Field(min_length=1,max_length=8)
@@ -16,7 +17,7 @@ class JobConfig(BaseModel):
     fetch_context:bool=False
 class Schedule(JobConfig):
     enabled:bool=False
-    at:str='18:30'
+    at:str='08:15'
 class Ask(BaseModel):
     question:str=Field(min_length=1,max_length=1000)
     job_id:int|None=None
@@ -107,6 +108,15 @@ def register_v3(app,db,user,fail,sym,v2):
         uid=j['user_id'];jid=j['id'];cfg=json.loads(j['config']);token=email_token(uid);reports=[]
         reconciliation=v2.reconcile_uid(uid);event(jid,'validation','PORTFOLIO','ok',f"{reconciliation['updated']} previous forecast statuses updated")
         portfolio=risk(uid);event(jid,'portfolio_risk','PORTFOLIO','review' if portfolio['flags'] else 'ok', '; '.join(portfolio['flags']) or 'No configured portfolio flags')
+        with db() as c:
+            bench=c.execute("SELECT symbol FROM dataset_meta WHERE user_id=? AND provider='upstox' AND kind='Index' AND lower(instrument_key)='nse_index|nifty 50' ORDER BY symbol LIMIT 1",(uid,)).fetchone()
+        benchmark=None
+        if bench:
+            benchmark,benchmeta=v2.get_rows(uid,bench['symbol'])
+            if cfg['refresh_provider'] and token and benchmeta:
+                try:
+                    v2.refresh(uid,token,bench['symbol'],benchmeta['instrument_key'],benchmeta['kind'],benchmeta['start']);benchmark=v2.get_rows(uid,bench['symbol'])[0]
+                except HTTPException:benchmark=None
         for s in cfg['symbols']:
             report={'symbol':s,'agents':{}}
             def put(stage,status,detail,msg):
@@ -144,19 +154,27 @@ def register_v3(app,db,user,fail,sym,v2):
             else:put('prediction','unavailable',{'reason':'Directional prediction supports equity/ETF/index only'},'Unsupported or unclassified asset')
             if model: put('validation','ok' if model['eligible'] else 'review',{k:model[k] for k in ('eligible','samples','brier','baseline_brier','neutral_brier','accuracy','trades','net_return','baseline_return','drawdown','reliability')},'Untouched holdout; fixed model and threshold')
             else:put('validation','unavailable',{'reason':'No validated model output'},'No model to validate')
+            regime=market_regime(rows,benchmark)
+            if regime['status']=='ok' and not regime.get('benchmark'):
+                regime['status']='review';regime['blockers']=['Link and refresh the official Nifty 50 benchmark for broad-market context']
+            put('market_regime',regime['status'],regime,'Trailing instrument and benchmark stress assessment')
+            try:quant=quantitative_research(rows,model)
+            except (ValueError,TypeError,IndexError,KeyError):quant={'status':'unavailable','reason':'Independent challenger could not validate features'}
+            put('quantitative_research',quant['status'],quant,'Separate chronological challenger')
+            with db() as c:
+                hist=[dict(r) for r in c.execute("SELECT * FROM predictions WHERE user_id=? AND symbol=? AND horizon=? AND version=? AND status='resolved' AND source LIKE 'Upstox V3 daily / %' ORDER BY entry_date DESC,id DESC LIMIT 180",(uid,s,cfg['horizon'],VERSION))]
+            adaptive=adaptive_learning(rows,hist)
+            put('adaptive_learning',adaptive['status'],adaptive,'Prospective nonoverlapping performance and drift review')
             put('portfolio_risk','review' if portfolio['flags'] else 'ok',portfolio,'Portfolio exposure review')
-            blockers=[]
-            if not data_ok:blockers.append('Data freshness, classification, gaps, refresh or provenance gate failed')
-            if not model or not model['eligible']:blockers.append('Independent holdout gate not met')
-            if portfolio['flags']:blockers.append('Portfolio risk flags require human review')
-            # No personalized buy/sell action; directional score remains separately visible.
-            if not ratios or not news:blockers.append('Fundamental/news evidence incomplete')
+            gate=orchestrate(report['agents'])
+            put('orchestrator',gate['status'],gate,'Central fail-closed evidence policy')
+            blockers=gate['blockers']
             decision={'status':'NO ACTION / REVIEW' if blockers else 'RESEARCH CANDIDATE / HUMAN REVIEW','blockers':blockers,'score':model['score'] if model else None,'direction':model['signal'] if model else None,'note':'Not an order, position size, target price, or validated investment recommendation.'}
             put('decision','review',decision,decision['status'])
             if model:record_prediction(uid,s,rows,meta,model,decision,utcnow())
             put('report','ok',{'summary':s+' · '+decision['status'],'data_date':anchor,'source':source,'available_agents':[k for k,v in report['agents'].items() if v['status']=='ok'],'unavailable_agents':[k for k,v in report['agents'].items() if v['status']=='unavailable'],'note':'Review model validation, data provenance and risk flags; no executed trade.'},'Evidence and blocked/eligible status recorded')
             reports.append(report)
-        return {'version':VERSION,'created':utcnow().isoformat(),'reports':reports,'portfolio':portfolio,'reconciled':reconciliation,'notes':['Current ratios/news are excluded from point-in-time predictions.','All agents are deterministic research modules; optional local AI only explains stored evidence.','No trade execution. Manual and scheduled jobs use the same workflow.']}
+        return {'version':VERSION,'pipeline_version':POLICY_VERSION,'created':utcnow().isoformat(),'reports':reports,'portfolio':portfolio,'reconciled':reconciliation,'notes':['Current ratios/news are excluded from point-in-time predictions.','All agents are deterministic research modules; optional local AI only explains stored evidence.','No trade execution. Manual and scheduled jobs use the same workflow.','Critical gates require a fresh linked Nifty 50 benchmark, independent challenger validation and at least 30 nonoverlapping verified forward outcomes. No automated model promotion.']}
     def work_one():
         with db() as c:
             c.execute('BEGIN IMMEDIATE')
@@ -223,7 +241,7 @@ def register_v3(app,db,user,fail,sym,v2):
     def schedule(req:Request):
         uid=user(req)['id']
         with db() as c:r=c.execute('SELECT config FROM agent_schedules WHERE user_id=?',(uid,)).fetchone()
-        return json.loads(r['config']) if r else {'enabled':False,'at':'18:30','symbols':[],'horizon':5,'cost_bps':25,'refresh_provider':False,'fetch_context':False}
+        return json.loads(r['config']) if r else {'enabled':False,'at':'08:15','symbols':[],'horizon':5,'cost_bps':25,'refresh_provider':False,'fetch_context':False}
     @app.put('/api/v3/schedule')
     def set_schedule(p:Schedule,req:Request):
         uid=user(req)['id'];cfg=settings(p)
@@ -240,7 +258,7 @@ def register_v3(app,db,user,fail,sym,v2):
         return {'ok':True}
     @app.get('/api/v3/health')
     def health(req:Request):
-        user(req);return {'worker_enabled':os.getenv('FINCAP_SCHEDULER','1')!='0','worker_alive':bool(thread and thread.is_alive()),'local_ai_configured':bool(os.getenv('FINCAP_OLLAMA_MODEL')),'stages':STAGES,'model':VERSION}
+        user(req);return {'worker_enabled':os.getenv('FINCAP_SCHEDULER','1')!='0','worker_alive':bool(thread and thread.is_alive()),'local_ai_configured':bool(os.getenv('FINCAP_OLLAMA_MODEL')),'stages':STAGES,'model':VERSION,'pipeline_policy':POLICY_VERSION}
     @app.post('/api/v3/ask')
     def ask(p:Ask,req:Request):
         uid=user(req)['id']
@@ -253,7 +271,7 @@ def register_v3(app,db,user,fail,sym,v2):
         result=json.loads(r['result']);summaries=[]
         for item in result['reports']:
             a=item['agents'];d=a['decision']['evidence'];tech=a['technical']['evidence'];data=a['data']['evidence']
-            summaries.append({'symbol':item['symbol'],'decision':d,'data':data,'technical':tech,'validation':a['validation']['evidence'],'fundamental':a['fundamental']['evidence'],'news':a['news']['evidence'],'sentiment':a['sentiment']['evidence']})
+            summaries.append({'symbol':item['symbol'],'decision':d,'data':data,'technical':tech,'validation':a['validation']['evidence'],'fundamental':a['fundamental']['evidence'],'news':a['news']['evidence'],'sentiment':a['sentiment']['evidence'],'critical_gates':{k:a[k]['evidence'] for k in ('market_regime','quantitative_research','adaptive_learning','orchestrator') if k in a}})
         evidence={'job_id':r['id'],'created':result['created'],'portfolio':result['portfolio'],'reports':summaries}
         if p.use_local_ai:
             try:return {'answer':local_llm(p.question,evidence),'mode':'local_ai_unverified','job_id':r['id']}

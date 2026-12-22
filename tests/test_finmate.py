@@ -140,8 +140,12 @@ class TestFlow(unittest.TestCase):
         job=a.get('/api/v3/jobs/'+str(jid)).json()
         self.assertEqual(job['status'],'completed',job)
         evidence=job['result']['reports'][0]['agents']
-        self.assertEqual(set(evidence),{'data','technical','fundamental','news','sentiment','prediction','validation','portfolio_risk','decision','report'})
+        self.assertEqual(set(evidence),{'data','technical','fundamental','news','sentiment','prediction','validation','market_regime','quantitative_research','adaptive_learning','portfolio_risk','orchestrator','decision','report'})
         self.assertEqual(evidence['prediction']['status'],'ok')
+        self.assertEqual(evidence['orchestrator']['status'],'review')
+        self.assertEqual(evidence['adaptive_learning']['status'],'unavailable')
+        self.assertIn('quantitative_research',evidence)
+        self.assertEqual(len(a.get('/api/v3/health').json()['stages']),14)
         self.assertEqual(evidence['decision']['evidence']['status'],'NO ACTION / REVIEW')
         self.assertEqual(evidence['fundamental']['status'],'unavailable')
         self.assertEqual(evidence['news']['status'],'unavailable')
@@ -273,6 +277,7 @@ class TestFlow(unittest.TestCase):
     def test_v9_automation(self):
         from app import db,operations_service,deliver_alert,collect_alerts
         from operations import bars
+        from critical_agents import POLICY_VERSION
         from unittest.mock import patch
         from datetime import datetime,timezone
         from v2 import fingerprint,IST
@@ -302,7 +307,7 @@ class TestFlow(unittest.TestCase):
                 decision={'status':'RESEARCH CANDIDATE / HUMAN REVIEW','blockers':[]}
                 info={'kind':'Equity'}
                 def report(s,d):
-                    return {'symbol':s,'agents':{'decision':{'evidence':d},'prediction':{'evidence':model},'data':{'status':'ok','evidence':info}}}
+                    return {'symbol':s,'agents':{'decision':{'evidence':d},'prediction':{'evidence':model},'data':{'status':'ok','evidence':info},'orchestrator':{'status':'ok','evidence':{'policy_version':POLICY_VERSION,'blockers':[]}}}}
                 result={'reports':[report('AUTO',decision),report('BLOCKED',{'status':'NO ACTION / REVIEW','blockers':['missing data']})]}
                 c.execute("INSERT INTO agent_jobs(user_id,kind,config,status,created,finished,result) VALUES(?, 'manual','{}','completed',?,?,?)",(uid,t.isoformat(),t.isoformat(),json.dumps(result)))
                 c.execute('INSERT INTO predictions(user_id,symbol,horizon,anchor,issued,source,version,score,signal,prefix_hash,status) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(uid,'AUTO',1,anchor,t.isoformat(),src,'fixture',.8,decision['status'],fingerprint(bars(c,uid,'AUTO')),'pending'))
@@ -385,6 +390,49 @@ class TestFlow(unittest.TestCase):
             with self.assertRaises(ValueError):recover(backup,destination)
             result=inspect({},destination);self.assertFalse(result['configuration_ready'])
             self.assertTrue(any(i['check']=='database consistency' and i['status']=='ok' for i in result['checks']))
+    def test_v11_critical_agents(self):
+        from critical_agents import market_regime,quantitative_research,adaptive_learning,orchestrate,REQUIRED
+        from v2 import fingerprint,IST
+        from datetime import datetime,time,timezone
+        from ensemble import ensemble
+        import pandas as pd
+        sample=Path(__file__).resolve().parents[1]/'examples'/'synthetic_v3_daily.csv'
+        raw=pd.read_csv(sample).to_dict('records')
+        primary=ensemble(raw,5);challenger=quantitative_research(raw,primary)
+        self.assertIn(challenger['status'],('ok','review'))
+        self.assertLess(challenger['train_end'],challenger['calibration_end'])
+        self.assertLess(challenger['calibration_end'],challenger['test_start'])
+        self.assertGreaterEqual(challenger['holdout_samples'],30)
+        self.assertEqual(quantitative_research(raw,None)['status'],'unavailable')
+        src='Upstox V3 daily / NSE_EQ|FIXTURE / adjustment unverified'
+        rows=[]
+        for i in range(160):
+            d=date(2025,1,1)+timedelta(days=i)
+            price=100+i*.1
+            rows.append(dict(date=d.isoformat(),open=price,high=price+1,low=price-1,close=price+.1,volume=100000,source=src))
+        self.assertEqual(market_regime(rows)['status'],'ok')
+        shock=[dict(r) for r in rows];shock[-1]['close']*=.70
+        self.assertEqual(market_regime(shock)['status'],'review')
+        history=[]
+        for i in range(30,100,2):
+            anchor=rows[i]['date'];entry=rows[i+1]['date']
+            issued=datetime.combine(date.fromisoformat(entry),time(8,0),IST).isoformat()
+            history.append({'id':i,'anchor':anchor,'entry_date':entry,'exit_date':entry,'issued':issued,'horizon':1,'source':src,'prefix_hash':fingerprint(rows[:i+1]),'score':.85,'actual':rows[i+1]['close']/rows[i+1]['open']-1})
+        audit=adaptive_learning(rows,history);self.assertEqual(audit['status'],'ok');self.assertEqual(audit['sample_count'],35)
+        self.assertEqual(adaptive_learning(rows,history[:5])['status'],'unavailable')
+        reversed_scores=[{**p,'score':.1} if i>=17 else p for i,p in enumerate(history)]
+        self.assertEqual(adaptive_learning(rows,reversed_scores)['status'],'review')
+        revised=[dict(r) for r in rows];revised[0]['close']+=.01
+        self.assertEqual(adaptive_learning(revised,history)['sample_count'],0)
+        duplicates=history+[dict(history[0],id=999)]
+        self.assertEqual(adaptive_learning(rows,duplicates)['sample_count'],35)
+        retrospective=[{**p,'issued':datetime.combine(date.fromisoformat(p['entry_date']),time(10),IST).isoformat()} for p in history]
+        self.assertEqual(adaptive_learning(rows,retrospective)['sample_count'],0)
+        stages={s:{'status':'ok','evidence':{}} for s in REQUIRED};stages['prediction']['evidence']={'signal':'POSITIVE RESEARCH CANDIDATE','eligible':True,'score':.7}
+        self.assertEqual(orchestrate(stages)['status'],'ok')
+        stages['adaptive_learning']={'status':'unavailable','evidence':{'reason':'insufficient forward samples'}}
+        self.assertEqual(orchestrate(stages)['status'],'review')
+        self.assertTrue(any('adaptive learning' in x for x in orchestrate(stages)['blockers']))
     def test_insufficient(self):
         with self.assertRaises(ValueError):analyze(dataset()[:10])
 if __name__=='__main__':unittest.main()
