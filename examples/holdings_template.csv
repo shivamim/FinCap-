@@ -1,0 +1,3 @@
+symbol,kind,quantity,average,mark,multiplier,mark_date
+DEMO-EQUITY,Equity,10,100,110,1,2020-01-01
+DEMO-ETF,ETF,5,200,210,1,2020-01-01
