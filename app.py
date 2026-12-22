@@ -32,7 +32,7 @@ async def protect(req,call_next):
         origin=req.headers.get('origin'); host=req.headers.get('host','')
         if origin and origin not in (f'http://{host}',f'https://{host}'): return JSONResponse({'detail':'Cross-origin request blocked'},403)
         if int(req.headers.get('content-length','0'))>8_000_000: return JSONResponse({'detail':'File too large (8 MB max)'},413)
-    res=await call_next(req); res.headers['Cache-Control']='no-store'; res.headers['X-Content-Type-Options']='nosniff'; res.headers['X-Frame-Options']='DENY'; res.headers['Referrer-Policy']='no-referrer'; return res
+    res=await call_next(req); res.headers['Cache-Control']='no-store'; res.headers['X-Content-Type-Options']='nosniff'; res.headers['X-Frame-Options']='DENY'; res.headers['Referrer-Policy']='no-referrer'; res.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"; return res
 
 def fail(msg,status=400): raise HTTPException(status,msg)
 def user(req):
@@ -147,10 +147,10 @@ def watch_add(p:Watch,req:Request):
 def watch_delete(p:Watch,req:Request):
     with db() as c:c.execute('DELETE FROM watchlist WHERE user_id=? AND symbol=? AND kind=?',(user(req)['id'],sym(p.symbol),kind(p.kind)))
     return {'ok':True}
-class DataImport(BaseModel):symbol:str;source:str;csv:str
+class DataImport(BaseModel):symbol:str;source:str;csv:str;kind:str='Equity'
 @app.post('/api/data')
 def data_import(p:DataImport,req:Request):
-    uid=user(req)['id'];s=sym(p.symbol);source=p.source.strip()[:120]
+    uid=user(req)['id'];s=sym(p.symbol);source=p.source.strip()[:120]; k=kind(p.kind)
     if not source: fail('Data provenance is required')
     reader=csv.DictReader(io.StringIO(p.csv.lstrip('\ufeff'))); required={'date','open','high','low','close','volume'}
     if not reader.fieldnames or not required.issubset(reader.fieldnames): fail('CSV must contain date,open,high,low,close,volume')
@@ -163,24 +163,19 @@ def data_import(p:DataImport,req:Request):
     if not rows: fail('CSV is empty')
     # Replace a symbol atomically to prevent mixing adjusted/unadjusted providers.
     with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        old=c.execute('SELECT provider,kind FROM dataset_meta WHERE user_id=? AND symbol=?',(uid,s)).fetchone()
+        if old and (old['provider']=='upstox' or old['kind']!=k): fail('Use a new alias for a different provider or asset class.',409)
         c.execute('DELETE FROM candles WHERE user_id=? AND symbol=?',(uid,s)); c.executemany('INSERT INTO candles VALUES(?,?,?,?,?,?,?,?,?)',rows)
+        c.execute("INSERT OR REPLACE INTO dataset_meta VALUES(?,?,?,'csv',NULL,NULL,datetime('now'))",(uid,s,k))
     return {'count':len(rows)}
 @app.get('/api/data')
 def datasets(req:Request):
-    with db() as c:return [dict(r) for r in c.execute('SELECT symbol,source,count(*) count,min(date) first,max(date) last FROM candles WHERE user_id=? GROUP BY symbol,source ORDER BY symbol',(user(req)['id'],))]
+    with db() as c:return [dict(r) for r in c.execute("SELECT candles.symbol,candles.source,count(*) count,min(date) first,max(date) last,COALESCE(dataset_meta.kind,'Unclassified') kind FROM candles LEFT JOIN dataset_meta ON dataset_meta.user_id=candles.user_id AND dataset_meta.symbol=candles.symbol WHERE candles.user_id=? GROUP BY candles.symbol,candles.source,dataset_meta.kind ORDER BY candles.symbol",(user(req)['id'],))]
 class Research(BaseModel):symbol:str;horizon:int=5;cost_bps:float=25
 @app.post('/api/research')
 def research(p:Research,req:Request):
-    uid=user(req)['id'];s=sym(p.symbol)
-    with db() as c: rows=[dict(r) for r in c.execute('SELECT date,open,high,low,close,volume,source FROM candles WHERE user_id=? AND symbol=? ORDER BY date',(uid,s))]
-    if not rows: fail('Import historical daily candles first')
-    try: result=analyze(rows,p.horizon,p.cost_bps)
-    except ValueError as e: fail(str(e))
-    result.update(symbol=s,source=rows[-1]['source']);
-    if (date.today()-date.fromisoformat(result['as_of'])).days>7: result.update(eligible=False,signal='STALE DATA / HISTORICAL RESEARCH ONLY')
-    if 'synthetic' in result['source'].lower() or 'demo' in result['source'].lower(): result.update(eligible=False,signal='DEMO ONLY / NOT TRADEABLE')
-    with db() as c:c.execute('INSERT INTO runs(user_id,symbol,created,result) VALUES(?,?,datetime(\'now\'),?)',(uid,s,json.dumps(result)))
-    return result
+    return v2_run(user(req)['id'],sym(p.symbol),p.horizon,p.cost_bps)
 @app.get('/api/runs')
 def runs(req:Request):
     with db() as c: return [dict(id=r['id'],created=r['created'],**json.loads(r['result'])) for r in c.execute('SELECT * FROM runs WHERE user_id=? ORDER BY id DESC LIMIT 30',(user(req)['id'],))]
@@ -194,6 +189,8 @@ def profile_set(p:Profile,req:Request):
     if p.goal not in ['Long-term + swing','Long-term','Swing'] or p.risk not in ['Conservative','Moderate','Aggressive']: fail('Invalid profile')
     with db() as c:c.execute('INSERT OR REPLACE INTO profile VALUES(?,?,?)',(user(req)['id'],p.goal,p.risk))
     return {'ok':True}
+from v2 import register
+v2_run=register(app,db,user,fail,sym,kind,num,day)
 app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
 @app.get('/')
 def index():return FileResponse(ROOT/'static'/'index.html')

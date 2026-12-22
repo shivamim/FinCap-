@@ -1,4 +1,6 @@
-# FinMate AI V1
+# FinCap / FinMate AI V2
+
+**Start with [V2_GUIDE.md](V2_GUIDE.md) for current setup, free Upstox integration, research workflow, audit journal and paper trading.** The remainder documents the original V1 foundation retained in V2.
 
 Private Indian-market research workspace. Runs on your computer with no required subscription, paid LLM, cloud database or API. This is a local-first research MVP, not a trading system or regulated advisory service. No guaranteed accuracy.
 
