@@ -169,9 +169,7 @@ def register(app,db,user,fail,sym,kind,num,day):
         uid=user(req)['id']
         with db() as c: rows=[dict(r) for r in c.execute('SELECT * FROM predictions WHERE user_id=? ORDER BY id DESC LIMIT 500',(uid,))]
         return rows
-    @app.post('/api/v2/reconcile')
-    def reconcile(req:Request):
-        uid=user(req)['id']
+    def reconcile_uid(uid):
         with db() as c:
             predictions=[dict(r) for r in c.execute("SELECT * FROM predictions WHERE user_id=? AND status='pending'",(uid,))]
             changed=0
@@ -190,9 +188,11 @@ def register(app,db,user,fail,sym,kind,num,day):
                 if status!='pending':
                     c.execute('UPDATE predictions SET status=?,entry_date=?,exit_date=?,actual=?,correct=? WHERE id=? AND user_id=? AND status=\'pending\'',(status,entry,exit,actual,correct,p['id'],uid));changed+=1
         return {'updated':changed}
-    @app.post('/api/v2/context')
-    def context(p:ResearchContext,req:Request):
-        uid,token=provider_token(req);key=keycheck(p.instrument_key)
+    @app.post('/api/v2/reconcile')
+    def reconcile(req:Request):
+        return reconcile_uid(user(req)['id'])
+    def context_data(token,key):
+        key=keycheck(key)
         result={'key':key,'retrieved':now().isoformat(),'ratios':[],'news':[],'errors':[]}
         isin=key.split('|',1)[1]
         if key.startswith(('NSE_EQ|','BSE_EQ|')) and re.fullmatch(r'IN[A-Z0-9]{10}',isin):
@@ -207,6 +207,9 @@ def register(app,db,user,fail,sym,kind,num,day):
             result['news']=[{k:r.get(k) for k in ('heading','summary','article_link','published_time')} for r in items if isinstance(r,dict)][:10]
         except (HTTPException,TypeError,ValueError):result['errors'].append('News unavailable')
         return result
+    @app.post('/api/v2/context')
+    def context(p:ResearchContext,req:Request):
+        uid,token=provider_token(req);return context_data(token,p.instrument_key)
     def paise(number):return int((Decimal(str(number))*100).quantize(Decimal('1'),rounding=ROUND_HALF_UP))
     @app.post('/api/v2/paper/start')
     def paper_start(p:Cash,req:Request):
@@ -282,4 +285,8 @@ def register(app,db,user,fail,sym,kind,num,day):
         if marked and max(exposures.values())/marked>.25:warnings.append('Largest marked cash instrument exceeds 25% of marked cash exposure; concentration requires review.')
         if any(r['kind'] in ('Futures','Options','Commodity') for r in h):warnings.append('Derivative / commodity records present; margin, greeks and expiry risks are not modeled.')
         return {'as_of':now().isoformat(),'refresh':refreshed,'reconciliation':outcomes,'research':research,'risk':{'marked_cash_assets':marked,'stale_records':stale,'warnings':warnings},'notes':['Workflow is explicitly initiated, not autonomous background scheduling.','Company news and fundamentals are separate context and not incorporated into model score.','No order placement or automatic action.']}
+    run.get_rows=get_rows
+    run.refresh=refresh
+    run.reconcile_uid=reconcile_uid
+    run.context_data=context_data
     return run

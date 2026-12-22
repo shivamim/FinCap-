@@ -1,14 +1,19 @@
 import csv,io, json,math,os,re,secrets,sqlite3,hashlib,hmac,time,urllib.request,urllib.error
 from pathlib import Path
 from datetime import date
-from contextlib import contextmanager
+from contextlib import contextmanager,asynccontextmanager
 from fastapi import FastAPI,Request,HTTPException
 from fastapi.responses import FileResponse,JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from engine import analyze
 ROOT=Path(__file__).parent; DB=Path(os.getenv('FINMATE_DB',str(ROOT/'data'/'finmate.sqlite3'))); DB.parent.mkdir(parents=True,exist_ok=True)
-app=FastAPI(title='FinMate AI',docs_url=None,redoc_url=None,openapi_url=None)
+@asynccontextmanager
+async def lifespan(app):
+    agent_service['startup']()
+    try:yield
+    finally:agent_service['shutdown']()
+app=FastAPI(title='FinCap AI',docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
 @contextmanager
 def db():
     c=sqlite3.connect(DB,timeout=15); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON')
@@ -191,6 +196,8 @@ def profile_set(p:Profile,req:Request):
     return {'ok':True}
 from v2 import register
 v2_run=register(app,db,user,fail,sym,kind,num,day)
+from agents import register_v3
+agent_service=register_v3(app,db,user,fail,sym,v2_run)
 app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
 @app.get('/')
 def index():return FileResponse(ROOT/'static'/'index.html')

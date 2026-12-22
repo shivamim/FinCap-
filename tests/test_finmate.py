@@ -114,6 +114,82 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(journal['TRUEFORWARD']['status'],'resolved')
         self.assertEqual(journal['REVISED']['status'],'invalid_data_revision')
 
+    def test_v3_agents(self):
+        from app import agent_service
+        from unittest.mock import patch
+        from datetime import datetime,timezone
+        from ensemble import ensemble
+        import pandas as pd
+        sample=Path(__file__).resolve().parents[1]/'examples'/'synthetic_v3_daily.csv'
+        rows=pd.read_csv(sample).to_dict('records')
+        model=ensemble(rows,5)
+        self.assertGreaterEqual(model['calibration'],30)
+        self.assertGreaterEqual(model['samples'],30)
+        self.assertLess(model['train_end'],model['calibration_end'])
+        self.assertLess(model['calibration_end'],model['test_start'])
+        self.assertTrue(0<=model['score']<=1)
+        a=TestClient(app);b=TestClient(app)
+        self.assertEqual(a.post('/api/signup',json={'email':'agent@example.com','password':'agent-test-password'}).status_code,200)
+        self.assertEqual(b.post('/api/signup',json={'email':'agentother@example.com','password':'agent-test-password'}).status_code,200)
+        self.assertEqual(a.post('/api/data',json={'symbol':'DEMO3','kind':'Equity','source':'Synthetic V3 demo','csv':sample.read_text()}).status_code,200)
+        cfg={'symbols':['DEMO3'],'horizon':5,'cost_bps':25,'refresh_provider':False,'fetch_context':False}
+        j=a.post('/api/v3/jobs',json=cfg);self.assertEqual(j.status_code,200,j.text);jid=j.json()['id']
+        self.assertEqual(a.post('/api/v3/jobs',json=cfg).status_code,409)
+        self.assertEqual(b.get('/api/v3/jobs/'+str(jid)).status_code,404)
+        self.assertTrue(agent_service['work_one']())
+        job=a.get('/api/v3/jobs/'+str(jid)).json()
+        self.assertEqual(job['status'],'completed',job)
+        evidence=job['result']['reports'][0]['agents']
+        self.assertEqual(set(evidence),{'data','technical','fundamental','news','sentiment','prediction','validation','portfolio_risk','decision','report'})
+        self.assertEqual(evidence['prediction']['status'],'ok')
+        self.assertEqual(evidence['decision']['evidence']['status'],'NO ACTION / REVIEW')
+        self.assertEqual(evidence['fundamental']['status'],'unavailable')
+        self.assertEqual(evidence['news']['status'],'unavailable')
+        self.assertEqual(a.get('/api/v2/journal').json()[0]['version'],'ensemble-v3.0')
+        self.assertEqual(a.get('/api/v2/journal').json()[0]['status'],'research_only')
+        self.assertEqual(a.post('/api/v3/ask',json={'question':'Why no signal?','job_id':jid}).status_code,200)
+        self.assertEqual(b.post('/api/v3/ask',json={'question':'Show evidence','job_id':jid}).status_code,404)
+        with patch('agents.local_llm',return_value='Local mock explanation'):
+            reply=a.post('/api/v3/ask',json={'question':'Explain','job_id':jid,'use_local_ai':True})
+            self.assertEqual(reply.json()['mode'],'local_ai_unverified')
+        self.assertEqual(a.put('/api/v3/schedule',json={**cfg,'enabled':True,'at':'18:30'}).status_code,200)
+        with patch('agents.utcnow',return_value=datetime(2026,12,21,14,0,tzinfo=timezone.utc)):
+            agent_service['schedule_due']();agent_service['schedule_due']()
+        jobs=a.get('/api/v3/jobs').json();scheduled=[j for j in jobs if j['kind']=='scheduled']
+        self.assertEqual(len(scheduled),1)
+        self.assertEqual(b.delete('/api/v3/jobs/'+str(scheduled[0]['id'])).status_code,409)
+        self.assertEqual(a.delete('/api/v3/jobs/'+str(scheduled[0]['id'])).status_code,200)
+        self.assertEqual(a.delete('/api/v3/schedule').status_code,200)
+        self.assertFalse(a.get('/api/v3/schedule').json()['enabled'])
+        self.assertEqual(b.get('/api/v3/jobs').json(),[])
+        # Exercise successful fundamentals, news and headline-tone stages using documented provider response shapes.
+        from app import db
+        with db() as c:
+            uid=c.execute("SELECT id FROM users WHERE email='agent@example.com'").fetchone()['id']
+            c.execute("UPDATE dataset_meta SET provider='upstox',instrument_key='NSE_EQ|INE002A01018' WHERE user_id=? AND symbol='DEMO3'",(uid,))
+        def provider_mock(path,token):
+            if path.endswith('/key-ratios'):return [{'name':'P/E','company_value':'20','sector_value':'18'}]
+            if path.startswith('/v2/news?'):return {'NSE_EQ|INE002A01018':[{'heading':'Company profit rises','summary':'Synthetic test fixture','article_link':'https://example.com/test','published_time':1760000000000}]}
+            raise AssertionError(path)
+        with patch.dict(os.environ,{'UPSTOX_OWNER_EMAIL':'agent@example.com','UPSTOX_ACCESS_TOKEN':'synthetic-test-token'}),patch('v2.upstox_get',side_effect=provider_mock):
+            item=a.post('/api/v3/jobs',json={**cfg,'fetch_context':True}).json()['id']
+            self.assertTrue(agent_service['work_one']())
+        evidence=a.get('/api/v3/jobs/'+str(item)).json()['result']['reports'][0]['agents']
+        self.assertEqual(evidence['fundamental']['evidence']['ratios'][0]['name'],'P/E')
+        self.assertEqual(evidence['news']['status'],'ok')
+        self.assertEqual(evidence['sentiment']['evidence']['positive'],1)
+        # Start the actual lifespan worker and observe a queued job reaching completion.
+        import time
+        with TestClient(app) as live:
+            self.assertEqual(live.post('/api/login',json={'email':'agent@example.com','password':'agent-test-password'}).status_code,200)
+            self.assertTrue(live.get('/api/v3/health').json()['worker_alive'])
+            self.assertEqual(live.get('/static/v3.js').status_code,200)
+            active=live.post('/api/v3/jobs',json=cfg).json()['id']
+            for _ in range(60):
+                result=live.get('/api/v3/jobs/'+str(active)).json()
+                if result['status'] in ('completed','failed'):break
+                time.sleep(.2)
+            self.assertEqual(result['status'],'completed',result)
     def test_insufficient(self):
         with self.assertRaises(ValueError):analyze(dataset()[:10])
 if __name__=='__main__':unittest.main()

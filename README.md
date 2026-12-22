@@ -1,4 +1,6 @@
-# FinCap / FinMate AI V2
+# FinCap / FinMate AI V3
+
+**Start with [V3_GUIDE.md](V3_GUIDE.md)** for the agent command center, persistent scheduled research, calibrated ensemble, journal, and optional local AI companion.
 
 **Start with [V2_GUIDE.md](V2_GUIDE.md) for current setup, free Upstox integration, research workflow, audit journal and paper trading.** The remainder documents the original V1 foundation retained in V2.
 
